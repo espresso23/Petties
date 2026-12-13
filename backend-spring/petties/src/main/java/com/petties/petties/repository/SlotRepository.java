@@ -2,7 +2,9 @@ package com.petties.petties.repository;
 
 import com.petties.petties.model.Slot;
 import com.petties.petties.model.enums.SlotStatus;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -22,6 +24,12 @@ public interface SlotRepository extends JpaRepository<Slot, UUID> {
 
         // Find available slots for a shift
         List<Slot> findByShift_ShiftIdAndStatusOrderByStartTime(UUID shiftId, SlotStatus status);
+
+        // Find available slots for a shift and lock them (SELECT ... FOR UPDATE)
+        // Used when reserving slots so two concurrent bookings cannot take the same slot
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        @Query("SELECT s FROM Slot s WHERE s.shift.shiftId = :shiftId AND s.status = :status ORDER BY s.startTime")
+        List<Slot> findByShiftIdAndStatusForUpdate(@Param("shiftId") UUID shiftId, @Param("status") SlotStatus status);
 
         // Find all available slots for a clinic on a specific date
         @Query("SELECT s FROM Slot s " +
