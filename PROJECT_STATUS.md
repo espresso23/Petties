@@ -1,8 +1,39 @@
 # 🐾 PETTIES Project Status
 
-> **Last Updated:** 2026-05-09
+> **Last Updated:** 2026-12-13
 > **Current Sprint:** Post Sprint 13 - Production Hardening & AI Enhancement
 > **Overall Progress:** ~97% (code-based scan)
+
+---
+
+### Security & Concurrency Hotfix: SePay Webhook + Slot Reservation (Code-based Evidence - 2026-12-13)
+
+**Scope:** Bugfix production cho 2 lỗi nghiêm trọng ở backend: webhook SePay không xác thực và đặt trùng slot khi có request đồng thời.
+
+**Implemented changes:**
+- **SePay webhook (`POST /webhooks/sepay`):**
+  - Xác thực header `Authorization: Apikey <key>` (so sánh constant-time với `sepay.webhook-api-key` / `SEPAY_WEBHOOK_API_KEY`); sai hoặc thiếu key trả 401; chưa cấu hình key thì từ chối toàn bộ (fail closed).
+  - DTO mới `SePayWebhookPayload` theo đúng payload webhook SePay (camelCase: `content`, `code`, `transferType`, `transferAmount`). DTO cũ `SePayTransactionDto` (snake_case của user API) khiến nội dung luôn null nên webhook trước đây không xử lý được giao dịch.
+  - Logic chuyển sang `SePayWebhookService` (`@Transactional`): chỉ xử lý giao dịch `in`, kiểm tra `transferAmount >= payment.amount`, khóa dòng payment (`PESSIMISTIC_WRITE`) để webhook gửi trùng/đồng thời chỉ được xử lý một lần.
+- **Slot reservation (`StaffAssignmentService.reserveStaffSlots`):**
+  - Đọc slot AVAILABLE bằng query khóa `SlotRepository.findByShiftIdAndStatusForUpdate` (`PESSIMISTIC_WRITE`) để 2 booking đồng thời không giữ cùng một slot.
+  - Booking thường: ném `BadRequestException` khi nhân viên không có ca phù hợp hoặc không đủ slot liên tiếp (trước đây bỏ qua im lặng, booking vẫn CONFIRMED mà không giữ slot).
+  - Booking SOS: giữ hành vi cũ (bỏ qua giữ slot, chỉ log warn) để không chặn SOS bypass.
+
+**Changed files (evidence):**
+- `backend-spring/petties/src/main/java/com/petties/petties/controller/SePayWebhookController.java`
+- `backend-spring/petties/src/main/java/com/petties/petties/service/SePayWebhookService.java` (mới)
+- `backend-spring/petties/src/main/java/com/petties/petties/integration/sepay/dto/SePayWebhookPayload.java` (mới)
+- `backend-spring/petties/src/main/java/com/petties/petties/repository/PaymentRepository.java`
+- `backend-spring/petties/src/main/java/com/petties/petties/repository/SlotRepository.java`
+- `backend-spring/petties/src/main/java/com/petties/petties/service/StaffAssignmentService.java`
+- `backend-spring/petties/src/main/resources/application.properties`, `docker-compose.dev.yml`, `docker-compose.prod.yml`, `.env*.example`
+
+**Test status:**
+- Mới: `SePayWebhookServiceUnitTest` (8), `SePayWebhookControllerUnitTest` (3), `StaffAssignmentServiceUnitTest$ReserveSlotsSafetyTests` (5): tất cả pass.
+- Full `mvn test`: 846 run, 0 fail, 323 error, 104 skip. 323 error là lỗi có sẵn trên `main` (các `@WebMvcTest` không load được context vì `ApiRateLimitInterceptor` cần `StringRedisTemplate`); baseline `main`: 830 run, 323 error.
+
+**Deploy note:** Cần cấu hình API key cho webhook trong dashboard SePay và đặt cùng giá trị vào `SEPAY_WEBHOOK_API_KEY` trong `.env.prod` trên EC2, nếu không webhook sẽ bị từ chối (401).
 
 ---
 
