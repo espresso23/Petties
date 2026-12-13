@@ -1,12 +1,14 @@
 package com.petties.petties.repository;
 
 import com.petties.petties.model.Payment;
+import jakarta.persistence.LockModeType;
 import com.petties.petties.model.enums.BookingStatus;
 import com.petties.petties.model.enums.PaymentMethod;
 import com.petties.petties.model.enums.PaymentStatus;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -32,6 +34,14 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
   Optional<Payment> findByBookingBookingId(UUID bookingId);
 
   Optional<Payment> findByPaymentDescription(String paymentDescription);
+
+  /**
+   * Tìm payment theo mã nội dung chuyển khoản và khóa dòng (SELECT ... FOR UPDATE).
+   * Dùng cho webhook thanh toán để tránh xử lý trùng khi nhận nhiều request đồng thời.
+   */
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query("SELECT p FROM Payment p WHERE p.paymentDescription = :paymentDescription")
+  Optional<Payment> findByPaymentDescriptionForUpdate(@Param("paymentDescription") String paymentDescription);
 
   Optional<Payment> findFirstBySubscriptionSubscriptionIdOrderByCreatedAtDesc(UUID subscriptionId);
 

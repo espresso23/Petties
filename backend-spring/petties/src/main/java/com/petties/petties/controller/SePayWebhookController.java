@@ -1,130 +1,74 @@
 package com.petties.petties.controller;
 
-import com.petties.petties.integration.sepay.dto.SePayTransactionDto;
-import com.petties.petties.model.Payment;
-import com.petties.petties.model.UserSubscription;
-import com.petties.petties.model.enums.PaymentStatus;
-import com.petties.petties.model.enums.UserSubscriptionStatus;
-import com.petties.petties.repository.PaymentRepository;
-import com.petties.petties.repository.UserSubscriptionRepository;
-import com.petties.petties.service.NotificationService;
-import lombok.RequiredArgsConstructor;
+import com.petties.petties.integration.sepay.dto.SePayWebhookPayload;
+import com.petties.petties.service.SePayWebhookService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.time.LocalDateTime;
-import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
- * Webhook controller for SePay payment notifications
+ * Webhook controller for SePay payment notifications.
+ *
+ * The endpoint is public (see SecurityConfig), so every request must carry the API key
+ * configured in the SePay dashboard: {@code Authorization: Apikey <SEPAY_WEBHOOK_API_KEY>}.
+ * Requests without a valid key are rejected with 401. If no key is configured the
+ * webhook rejects everything (fail closed).
  */
 @RestController
 @RequestMapping("/webhooks/sepay")
-@RequiredArgsConstructor
 @Slf4j
 public class SePayWebhookController {
 
-    private final PaymentRepository paymentRepository;
-    private final UserSubscriptionRepository userSubscriptionRepository;
-    private final NotificationService notificationService;
+    private static final String APIKEY_PREFIX = "Apikey ";
 
-    // Pattern for matching subscription payment codes (e.g., SUB8A1B2C3D)
-    private static final Pattern SUB_PATTERN = Pattern.compile("SUB([A-Z0-9]{8})");
+    private final SePayWebhookService sePayWebhookService;
+    private final String webhookApiKey;
 
-    @PostMapping
-    public ResponseEntity<String> handleSePayWebhook(@RequestBody SePayTransactionDto transaction) {
-        log.info("Received SePay webhook: txId={}, amountIn={}, content='{}'",
-                transaction.getId(), transaction.getAmountIn(), transaction.getTransactionContent());
-
-        String content = transaction.getTransactionContent();
-        if (content == null) {
-            return ResponseEntity.ok("ACK_NO_CONTENT");
-        }
-
-        content = content.toUpperCase();
-
-        // Check for Subscription Payment
-        Matcher subMatcher = SUB_PATTERN.matcher(content);
-        if (subMatcher.find()) {
-            String subCode = "SUB" + subMatcher.group(1);
-            return processSubscriptionPayment(subCode, transaction);
-        }
-
-        // Add other patterns if needed (e.g., for direct booking payments)
-        log.info("No matching pattern found in SePay content: '{}'", content);
-        return ResponseEntity.ok("ACK");
+    public SePayWebhookController(SePayWebhookService sePayWebhookService,
+            @Value("${sepay.webhook-api-key:}") String webhookApiKey) {
+        this.sePayWebhookService = sePayWebhookService;
+        this.webhookApiKey = webhookApiKey;
     }
 
-    private ResponseEntity<String> processSubscriptionPayment(String subCode, SePayTransactionDto tx) {
-        log.info("Processing subscription payment for code: {}", subCode);
+    @PostMapping
+    public ResponseEntity<String> handleSePayWebhook(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @RequestBody SePayWebhookPayload transaction) {
 
-        Optional<Payment> paymentOpt = paymentRepository.findByPaymentDescription(subCode);
-        if (paymentOpt.isEmpty()) {
-            log.warn("No payment found matching description: {}", subCode);
-            return ResponseEntity.ok("NOT_FOUND");
+        if (!isAuthorized(authorization)) {
+            log.warn("Rejected SePay webhook with missing/invalid API key (txId={})", transaction.getId());
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Không có quyền truy cập");
         }
 
-        Payment payment = paymentOpt.get();
-        if (payment.getStatus() == PaymentStatus.PAID) {
-            log.info("Payment {} already marked as PAID", payment.getPaymentId());
-            return ResponseEntity.ok("ALREADY_PAID");
+        log.info("Received SePay webhook: txId={}, type={}, amount={}, code={}, content='{}'",
+                transaction.getId(), transaction.getTransferType(), transaction.getTransferAmount(),
+                transaction.getCode(), transaction.getContent());
+
+        SePayWebhookService.Result result = sePayWebhookService.handle(transaction);
+        // Always 200 for authenticated requests so SePay does not keep retrying
+        return ResponseEntity.ok(result.name());
+    }
+
+    boolean isAuthorized(String authorization) {
+        if (webhookApiKey == null || webhookApiKey.isBlank()) {
+            log.error("sepay.webhook-api-key is not configured; rejecting SePay webhook");
+            return false;
         }
-
-        // 1. Mark payment as paid
-        payment.markAsPaid();
-        paymentRepository.save(payment);
-
-        // 2. Activate linked subscription
-        UserSubscription sub = payment.getSubscription();
-        if (sub != null) {
-            sub.setStatus(UserSubscriptionStatus.ACTIVE);
-
-            int durationDays = (sub.getPlan() != null) ? sub.getPlan().getDurationDays() : 30;
-
-            // Check if there is an existing ACTIVE subscription to calculate extension.
-            Optional<UserSubscription> currentActiveOpt = userSubscriptionRepository
-                    .findActiveSubscriptionByClinicId(sub.getClinic().getClinicId());
-
-            if (currentActiveOpt.isPresent()
-                    && !currentActiveOpt.get().getSubscriptionId().equals(sub.getSubscriptionId())) {
-                UserSubscription currentActive = currentActiveOpt.get();
-                if (currentActive.getEndDate() != null && currentActive.getEndDate().isAfter(LocalDateTime.now())) {
-                    // CUMULATE (Gia hạn cộng dồn)
-                    sub.setStartDate(LocalDateTime.now());
-                    sub.setEndDate(currentActive.getEndDate().plusDays(durationDays));
-
-                    // Expire the old subscription so the new one fully takes over with the total
-                    // remaining time
-                    currentActive.setStatus(UserSubscriptionStatus.EXPIRED);
-                    userSubscriptionRepository.save(currentActive);
-
-                    log.info("Cumulated subscription for clinic {}. Old EndDate: {}, New EndDate: {}",
-                            sub.getClinic().getName(), currentActive.getEndDate(), sub.getEndDate());
-                } else {
-                    sub.setStartDate(LocalDateTime.now());
-                    sub.setEndDate(LocalDateTime.now().plusDays(durationDays));
-                }
-            } else {
-                sub.setStartDate(LocalDateTime.now());
-                sub.setEndDate(LocalDateTime.now().plusDays(durationDays));
-            }
-
-            userSubscriptionRepository.save(sub);
-            log.info("Subscription {} activated for clinic {}. End date: {}",
-                    sub.getSubscriptionId(), sub.getClinic().getName(), sub.getEndDate());
-
-            // 3. Send notification to owner
-            notificationService.sendSubscriptionSuccessNotification(sub);
-        } else {
-            log.error("Payment {} is not linked to any subscription", payment.getPaymentId());
+        if (authorization == null || !authorization.startsWith(APIKEY_PREFIX)) {
+            return false;
         }
-
-        return ResponseEntity.ok("SUCCESS");
+        byte[] provided = authorization.substring(APIKEY_PREFIX.length()).trim().getBytes(StandardCharsets.UTF_8);
+        byte[] expected = webhookApiKey.getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(provided, expected);
     }
 }
