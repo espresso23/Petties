@@ -488,14 +488,28 @@ public class StaffAssignmentService {
     }
 
     private void reserveStaffSlots(UUID staffId, LocalDate date, LocalTime startTime, int slotsNeeded, BookingServiceItem item) {
+        // SOS bookings may be force-assigned to a staff outside their shift (SOS bypass),
+        // so a missing shift or busy slots must not block them.
+        boolean isSOS = item.getBooking() != null
+                && item.getBooking().getType() == com.petties.petties.model.enums.BookingType.SOS;
+
         List<StaffShift> shifts = staffShiftRepository.findByStaff_UserIdAndWorkDate(staffId, date);
         LocalTime endTime = startTime.plusMinutes(slotsNeeded * 30L);
         StaffShift matchingShift = shifts.stream()
                 .filter(s -> !s.getStartTime().isAfter(startTime) && !s.getEndTime().isBefore(endTime))
                 .findFirst().orElse(null);
-        if (matchingShift == null) return;
+        if (matchingShift == null) {
+            if (isSOS) {
+                log.warn("SOS booking: staff {} has no shift covering {}-{} on {}, skipping slot reservation",
+                        staffId, startTime, endTime, date);
+                return;
+            }
+            log.warn("No shift for staff {} covering {}-{} on {}", staffId, startTime, endTime, date);
+            throw new BadRequestException("Nhân viên không có ca làm việc phù hợp vào " + startTime + " ngày " + date);
+        }
 
-        List<Slot> availableSlots = slotRepository.findByShift_ShiftIdAndStatusOrderByStartTime(matchingShift.getShiftId(), SlotStatus.AVAILABLE);
+        // Lock the available slots of this shift so a concurrent booking cannot reserve the same slots
+        List<Slot> availableSlots = slotRepository.findByShiftIdAndStatusForUpdate(matchingShift.getShiftId(), SlotStatus.AVAILABLE);
         List<Slot> toBook = new ArrayList<>();
         LocalTime expected = startTime;
         for (Slot s : availableSlots) {
@@ -506,16 +520,27 @@ public class StaffAssignmentService {
             }
         }
 
-        if (toBook.size() == slotsNeeded) {
-            for (Slot s : toBook) {
-                s.setStatus(SlotStatus.BOOKED);
-                slotRepository.save(s);
-                BookingSlot bs = new BookingSlot();
-                bs.setSlot(s);
-                bs.setBookingServiceItem(item);
-                bs.setBooking(item.getBooking());
-                bookingSlotRepository.save(bs);
+        if (toBook.size() < slotsNeeded) {
+            if (isSOS) {
+                log.warn("SOS booking: only {}/{} free slots for staff {} at {} on {}, skipping slot reservation",
+                        toBook.size(), slotsNeeded, staffId, startTime, date);
+                return;
+            } else {
+                log.warn("Not enough free slots for staff {} at {} on {}: {}/{}",
+                        staffId, startTime, date, toBook.size(), slotsNeeded);
+                throw new BadRequestException("Khung giờ " + startTime + " ngày " + date
+                        + " của nhân viên đã được đặt. Vui lòng chọn giờ hoặc nhân viên khác.");
             }
+        }
+
+        for (Slot s : toBook) {
+            s.setStatus(SlotStatus.BOOKED);
+            slotRepository.save(s);
+            BookingSlot bs = new BookingSlot();
+            bs.setSlot(s);
+            bs.setBookingServiceItem(item);
+            bs.setBooking(item.getBooking());
+            bookingSlotRepository.save(bs);
         }
     }
 

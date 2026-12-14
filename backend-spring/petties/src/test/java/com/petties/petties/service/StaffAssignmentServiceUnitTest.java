@@ -6,6 +6,7 @@ import com.petties.petties.dto.booking.StaffOptionDTO;
 import com.petties.petties.exception.BadRequestException;
 import com.petties.petties.exception.ResourceNotFoundException;
 import com.petties.petties.model.*;
+import com.petties.petties.model.enums.BookingType;
 import com.petties.petties.model.enums.Role;
 import com.petties.petties.model.enums.ServiceCategory;
 import com.petties.petties.model.enums.SlotStatus;
@@ -195,7 +196,7 @@ public class StaffAssignmentServiceUnitTest {
                                         .thenReturn(List.of(shift));
 
                         Slot slot = createMockSlot(shift.getShiftId(), testTime, testTime.plusMinutes(30), SlotStatus.AVAILABLE);
-                        when(slotRepository.findByShift_ShiftIdAndStatusOrderByStartTime(shift.getShiftId(), SlotStatus.AVAILABLE))
+                        when(slotRepository.findByShiftIdAndStatusForUpdate(shift.getShiftId(), SlotStatus.AVAILABLE))
                                         .thenReturn(List.of(slot));
 
                         // Act
@@ -279,9 +280,106 @@ public class StaffAssignmentServiceUnitTest {
                         
                         List<Slot> slots = List.of(createMockSlot(shift.getShiftId(), testTime, testTime.plusMinutes(30), SlotStatus.AVAILABLE));
                         when(slotRepository.findByShift_ShiftIdAndStatusOrderByStartTime(shift.getShiftId(), SlotStatus.AVAILABLE)).thenReturn(slots);
+                        when(slotRepository.findByShiftIdAndStatusForUpdate(shift.getShiftId(), SlotStatus.AVAILABLE)).thenReturn(slots);
 
                         // Act
                         assertDoesNotThrow(() -> staffAssignmentService.reassignStaffForService(serviceItemId, staff1Id, bookingServiceItemRepository));
+                }
+        }
+
+        @Nested
+        @DisplayName("reserveSlotsForBooking - concurrency & missing slots")
+        class ReserveSlotsSafetyTests {
+
+                private Booking newBooking(BookingType type) {
+                        Booking booking = new Booking();
+                        booking.setBookingId(UUID.randomUUID());
+                        booking.setBookingCode("BK-SAFE");
+                        booking.setBookingDate(testDate);
+                        booking.setBookingTime(testTime);
+                        booking.setType(type);
+
+                        com.petties.petties.model.ClinicService service = new com.petties.petties.model.ClinicService();
+                        service.setDurationTime(60); // needs 2 slots
+
+                        BookingServiceItem item = new BookingServiceItem();
+                        item.setBooking(booking);
+                        item.setService(service);
+                        item.setAssignedStaff(staff1);
+                        booking.setBookingServices(List.of(item));
+                        return booking;
+                }
+
+                @Test
+                @DisplayName("Should lock slots with FOR UPDATE query and book all consecutive slots")
+                void shouldUseLockingQueryAndBookAllSlots() {
+                        Booking booking = newBooking(BookingType.IN_CLINIC);
+                        StaffShift shift = createMockShift(staff1, testDate, LocalTime.of(8, 0), LocalTime.of(17, 0));
+                        when(staffShiftRepository.findByStaff_UserIdAndWorkDate(staff1Id, testDate)).thenReturn(List.of(shift));
+                        Slot s1 = createMockSlot(shift.getShiftId(), testTime, testTime.plusMinutes(30), SlotStatus.AVAILABLE);
+                        Slot s2 = createMockSlot(shift.getShiftId(), testTime.plusMinutes(30), testTime.plusMinutes(60), SlotStatus.AVAILABLE);
+                        when(slotRepository.findByShiftIdAndStatusForUpdate(shift.getShiftId(), SlotStatus.AVAILABLE))
+                                        .thenReturn(List.of(s1, s2));
+
+                        staffAssignmentService.reserveSlotsForBooking(booking);
+
+                        assertEquals(SlotStatus.BOOKED, s1.getStatus());
+                        assertEquals(SlotStatus.BOOKED, s2.getStatus());
+                        verify(bookingSlotRepository, times(2)).save(any(BookingSlot.class));
+                        verify(slotRepository, never()).findByShift_ShiftIdAndStatusOrderByStartTime(any(), any());
+                }
+
+                @Test
+                @DisplayName("Should throw when a slot was already taken (e.g. by a concurrent booking)")
+                void shouldThrowWhenNotEnoughFreeSlots() {
+                        Booking booking = newBooking(BookingType.IN_CLINIC);
+                        StaffShift shift = createMockShift(staff1, testDate, LocalTime.of(8, 0), LocalTime.of(17, 0));
+                        when(staffShiftRepository.findByStaff_UserIdAndWorkDate(staff1Id, testDate)).thenReturn(List.of(shift));
+                        // Only the first of the two needed slots is still free
+                        Slot s1 = createMockSlot(shift.getShiftId(), testTime, testTime.plusMinutes(30), SlotStatus.AVAILABLE);
+                        when(slotRepository.findByShiftIdAndStatusForUpdate(shift.getShiftId(), SlotStatus.AVAILABLE))
+                                        .thenReturn(List.of(s1));
+
+                        BadRequestException ex = assertThrows(BadRequestException.class,
+                                        () -> staffAssignmentService.reserveSlotsForBooking(booking));
+                        assertTrue(ex.getMessage().contains("đã được đặt"));
+                        assertEquals(SlotStatus.AVAILABLE, s1.getStatus());
+                        verify(bookingSlotRepository, never()).save(any());
+                }
+
+                @Test
+                @DisplayName("Should throw when staff has no shift covering the booking time")
+                void shouldThrowWhenNoMatchingShift() {
+                        Booking booking = newBooking(BookingType.IN_CLINIC);
+                        when(staffShiftRepository.findByStaff_UserIdAndWorkDate(staff1Id, testDate)).thenReturn(List.of());
+
+                        BadRequestException ex = assertThrows(BadRequestException.class,
+                                        () -> staffAssignmentService.reserveSlotsForBooking(booking));
+                        assertTrue(ex.getMessage().contains("không có ca làm việc phù hợp"));
+                        verify(bookingSlotRepository, never()).save(any());
+                }
+
+                @Test
+                @DisplayName("SOS booking should not fail when staff has no shift (SOS bypass)")
+                void sosBookingShouldSkipWhenNoShift() {
+                        Booking booking = newBooking(BookingType.SOS);
+                        when(staffShiftRepository.findByStaff_UserIdAndWorkDate(staff1Id, testDate)).thenReturn(List.of());
+
+                        assertDoesNotThrow(() -> staffAssignmentService.reserveSlotsForBooking(booking));
+                        verify(bookingSlotRepository, never()).save(any());
+                }
+
+                @Test
+                @DisplayName("SOS booking should not fail when slots are busy (SOS bypass)")
+                void sosBookingShouldSkipWhenSlotsBusy() {
+                        Booking booking = newBooking(BookingType.SOS);
+                        StaffShift shift = createMockShift(staff1, testDate, LocalTime.of(8, 0), LocalTime.of(17, 0));
+                        when(staffShiftRepository.findByStaff_UserIdAndWorkDate(staff1Id, testDate)).thenReturn(List.of(shift));
+                        when(slotRepository.findByShiftIdAndStatusForUpdate(shift.getShiftId(), SlotStatus.AVAILABLE))
+                                        .thenReturn(List.of());
+
+                        assertDoesNotThrow(() -> staffAssignmentService.reserveSlotsForBooking(booking));
+                        verify(bookingSlotRepository, never()).save(any());
                 }
         }
 }

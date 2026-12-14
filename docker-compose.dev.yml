@@ -118,6 +118,7 @@ services:
       JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
       #SePay API Token
       SEPAY_API_TOKEN: ${SEPAY_API_TOKEN:-}
+      SEPAY_WEBHOOK_API_KEY: ${SEPAY_WEBHOOK_API_KEY:-}
       # Location Service (Goong.io)
       GOONG_API_KEY: ${GOONG_API_KEY:-}
     dns:
